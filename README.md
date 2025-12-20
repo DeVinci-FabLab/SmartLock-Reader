@@ -1,8 +1,8 @@
 # SmartLock-Reader
 
-![SmartLock Reader](./docs/assets/demo.png)
+> SmartLock auxilary card reader with web interface to display read card UIDs.
 
-SmartLock auxilary card reader with web interface to display read card UIDs.
+![SmartLock Reader](./docs/assets/demo.png)
 
 ## Overview
 
