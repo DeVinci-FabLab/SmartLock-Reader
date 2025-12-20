@@ -25,6 +25,15 @@ Software components:
 - Display history of read cards on a web page
 - Copy button to copy card UID to clipboard
 
+## Details
+
+Wifi access point credentials:
+
+- SSID: SmartLock-Reader
+- Password: 12345678
+
+And access the web interface at: `http://192.168.4.1/`.
+
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
