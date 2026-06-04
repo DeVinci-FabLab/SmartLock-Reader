@@ -2,106 +2,175 @@
 #include <ESP8266WebServer.h>
 #include <Wire.h>
 #include <Adafruit_PN532.h>
+#include <LCD-I2C.h>
+#include <BearSSLHelpers.h>
 
 // WiFi Access Point credentials
 const char* ap_ssid = "SmartLock-Reader";
 const char* ap_password = "12345678";
 // Webpage accessible at: http://192.168.4.1/
 
-#define PN532_IRQ   (2)
-#define PN532_RESET (3)
+Adafruit_PN532 nfc(-1, -1);
+LCD_I2C lcd(0x27, 16, 2);
 
-Adafruit_PN532 nfc(PN532_IRQ, PN532_RESET);
 ESP8266WebServer server(80);
 
-String lastUID = "No card detected";
-String uidHistory[20]; // Store last 20 UIDs
+String lastUIDHash = "No card detected";
+String uidHistory[20];
 int historyCount = 0;
 unsigned long lastCardTime = 0;
+bool clearScreenFlag = false;
 
+String calculateSHA256(String input);
+void handleRoot();
+void handleUID();
+void handleHistory();
+
+// ══════════════════════════════════════════════════════════
 void setup() {
   Serial.begin(115200);
-  
-  // Start Access Point
-  WiFi.softAP(ap_ssid, ap_password);
-  Serial.println("Access Point Started");
-  Serial.print("IP Address: ");
-  Serial.println(WiFi.softAPIP());
-  
-  // Initialize NFC
+  delay(500);
+  Serial.println("\n\n=== STARTUP ===");
+
+  // 1. I2C
   Wire.begin(D2, D1);
+  Serial.println("[1] Wire OK");
+
+  // 2. LCD
+  lcd.begin(&Wire);
+  lcd.display();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Starting...");
+  Serial.println("[2] LCD OK");
+
+  // 3. WiFi AP
+  WiFi.softAP(ap_ssid, ap_password);
+  Serial.print("[3] AP IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  // 4. PN532
   nfc.begin();
-  
+  delay(100);
   uint32_t versiondata = nfc.getFirmwareVersion();
+
   if (!versiondata) {
-    Serial.println("PN532 not found!");
-    lastUID = "ERROR: PN532 not found!";
+    Serial.println("[4] ERROR: PN532 not found!");
+    lastUIDHash = "ERROR: PN532 not found!";
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("PN532 Error!");
+    lcd.setCursor(0, 1);
+    lcd.print("Check wiring");
   } else {
     nfc.SAMConfig();
-    Serial.println("PN532 Ready");
+    Serial.println("[4] PN532 OK");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Ready to scan");
+    lcd.setCursor(0, 1);
+    lcd.print("Scan your card");
   }
-  
-  // Web server routes
+
+  // 5. Web server
   server.on("/", handleRoot);
   server.on("/uid", handleUID);
   server.on("/history", handleHistory);
   server.begin();
-  Serial.println("Web server started");
+  Serial.println("[5] Web server OK");
+  Serial.println("=== SETUP COMPLETE ===");
 }
 
+// ══════════════════════════════════════════════════════════
 void loop() {
   server.handleClient();
-  
+
+  if (lastUIDHash.startsWith("ERROR"))
+    return;
+
   uint8_t uid[7];
   uint8_t uidLength;
-  
-  boolean success = nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &uidLength, 100);
-  
+
+  boolean success = nfc.readPassiveTargetID(
+      PN532_MIFARE_ISO14443A, uid, &uidLength, 100);
+
   if (success) {
-    String uidStr = "";
+    String uidRaw = "";
     for (uint8_t i = 0; i < uidLength; i++) {
-      if (uid[i] < 0x10) uidStr += "0";
-      uidStr += String(uid[i], HEX);
+      if (i > 0) uidRaw += ":";
+      if (uid[i] < 0x10) uidRaw += "0";
+      uidRaw += String(uid[i], HEX);
     }
-    uidStr.toUpperCase();
-    
-    // Check if UID is different from last one
-    if (lastUID != uidStr) {
-      lastUID = uidStr;
-      lastCardTime = millis();
-      
-      // Check if UID already exists in history
-      bool alreadyExists = false;
-      for (int i = 0; i < historyCount; i++) {
-        if (uidHistory[i] == uidStr) {
-          alreadyExists = true;
-          break;
-        }
+    uidRaw.toUpperCase();
+
+    String hash = calculateSHA256(uidRaw);
+
+    bool known = false;
+    for (int i = 0; i < historyCount; i++) {
+      if (uidHistory[i] == hash) {
+        known = true;
+        break;
       }
-      
-      // Only add if not already in history
-      if (!alreadyExists) {
-        // Shift history if full
-        if (historyCount >= 20) {
-          for (int i = 0; i < 19; i++) {
-            uidHistory[i] = uidHistory[i + 1];
-          }
-          historyCount = 19;
-        }
-        uidHistory[historyCount++] = uidStr;
-      }
-      
-      Serial.println("Card detected: " + uidStr);
     }
-    delay(1000);
+
+    lcd.clear();
+    if (known) {
+      Serial.println("Known card: " + hash);
+      lcd.setCursor(0, 0);
+      lcd.print("Card already");
+      lcd.setCursor(0, 1);
+      lcd.print("registered");
+    } else {
+      lastUIDHash = hash;
+
+      if (historyCount >= 20) {
+        for (int i = 0; i < 19; i++)
+          uidHistory[i] = uidHistory[i + 1];
+        historyCount = 19;
+      }
+      uidHistory[historyCount++] = hash;
+
+      Serial.println("New card: " + hash);
+      lcd.setCursor(0, 0);
+      lcd.print("New card!");
+      lcd.setCursor(0, 1);
+      lcd.print(hash.substring(0, 16));
+    }
+
+    lastCardTime = millis();
+    clearScreenFlag = true;
+    delay(800);
   }
-  
-  // Clear current UID after 5 seconds of no detection
-  if (millis() - lastCardTime > 5000 && lastUID != "No card detected" && !lastUID.startsWith("ERROR")) {
-    lastUID = "No card detected";
+
+  if (clearScreenFlag && (millis() - lastCardTime > 5000)) {
+    lastUIDHash = "No card detected";
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Ready to scan");
+    lcd.setCursor(0, 1);
+    lcd.print("Scan your card");
+    clearScreenFlag = false;
   }
 }
 
+// ══════════════════════════════════════════════════════════
+String calculateSHA256(String input) {
+  br_sha256_context ctx;
+  br_sha256_init(&ctx);
+  br_sha256_update(&ctx, input.c_str(), input.length());
+  uint8_t hash[32];
+  br_sha256_out(&ctx, hash);
+
+  String result = "";
+  for (int i = 0; i < 32; i++) {
+    if (hash[i] < 0x10) result += "0";
+    result += String(hash[i], HEX);
+  }
+  result.toUpperCase();
+  return result;
+}
+
+// ══════════════════════════════════════════════════════════
 void handleRoot() {
   String html = R"rawliteral(
 <!DOCTYPE html>
@@ -155,7 +224,8 @@ void handleRoot() {
       margin-bottom: 15px;
     }
     #uid {
-      font-size: 24px;
+      font-family: 'Courier New', monospace;
+      font-size: 14px;
       font-weight: bold;
       color: #667eea;
       padding: 20px;
@@ -211,7 +281,7 @@ void handleRoot() {
     }
     .history-uid {
       font-family: 'Courier New', monospace;
-      font-size: 16px;
+      font-size: 13px;
       color: #495057;
       font-weight: 600;
       flex: 1;
@@ -258,16 +328,16 @@ void handleRoot() {
   <div class="container">
     <div class="header">
       <h1>SmartLock NFC Reader</h1>
-      <p>Place your NFC card near the reader</p>
+      <p>SHA-256 protected</p>
     </div>
-    
+
     <div class="card current-scan">
-      <h2>Current Scan</h2>
+      <h2>Current Card (SHA-256)</h2>
       <div id="uid">No card detected</div>
-      <button class="copy-btn" id="mainCopyBtn" onclick="copyCurrentUID()">Copy UID</button>
+      <button class="copy-btn" id="mainCopyBtn" onclick="copyCurrentUID()">Copy Hash</button>
       <div class="status" id="status"></div>
     </div>
-    
+
     <div class="card history-section">
       <h2>Scan History</h2>
       <div class="history-list" id="history">
@@ -275,10 +345,10 @@ void handleRoot() {
       </div>
     </div>
   </div>
-  
+
   <script>
     let lastHistoryData = [];
-    
+
     function updateUID() {
       fetch('/uid')
         .then(response => response.text())
@@ -286,12 +356,11 @@ void handleRoot() {
           document.getElementById('uid').textContent = data;
         });
     }
-    
+
     function updateHistory() {
       fetch('/history')
         .then(response => response.json())
         .then(data => {
-          // Only update if history changed
           if (JSON.stringify(data) !== JSON.stringify(lastHistoryData)) {
             lastHistoryData = data;
             const historyDiv = document.getElementById('history');
@@ -312,20 +381,20 @@ void handleRoot() {
           }
         });
     }
-    
+
     function copyCurrentUID() {
       const uid = document.getElementById('uid').textContent;
       const btn = document.getElementById('mainCopyBtn');
-      
+
       if (uid !== 'No card detected' && !uid.startsWith('ERROR')) {
         copyToClipboard(uid, btn);
       }
     }
-    
+
     function copyHistoryUID(uid, button) {
       copyToClipboard(uid, button);
     }
-    
+
     function copyToClipboard(text, button) {
       const textArea = document.createElement('textarea');
       textArea.value = text;
@@ -333,46 +402,45 @@ void handleRoot() {
       textArea.style.left = '-999999px';
       document.body.appendChild(textArea);
       textArea.select();
-      
+
       try {
         document.execCommand('copy');
-        
+
         const originalText = button.textContent;
         button.classList.add('copied');
         button.textContent = 'Copied!';
-        document.getElementById('status').textContent = 'UID copied to clipboard!';
-        
+        document.getElementById('status').textContent = 'Hash copied to clipboard!';
+
         setTimeout(() => {
           button.classList.remove('copied');
           button.textContent = originalText;
           document.getElementById('status').textContent = '';
         }, 1500);
-        
+
       } catch (err) {
         console.error('Copy failed:', err);
       }
-      
+
       document.body.removeChild(textArea);
     }
-    
-    // Auto-refresh every 500ms
+
     setInterval(() => {
       updateUID();
       updateHistory();
     }, 500);
-    
+
     updateUID();
     updateHistory();
   </script>
 </body>
 </html>
 )rawliteral";
-  
+
   server.send(200, "text/html", html);
 }
 
 void handleUID() {
-  server.send(200, "text/plain", lastUID);
+  server.send(200, "text/plain", lastUIDHash);
 }
 
 void handleHistory() {
